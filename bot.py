@@ -80,24 +80,6 @@ if PROXY:
     apihelper.proxy = {"https": PROXY, "http": PROXY}
 
 bot = telebot.TeleBot(TOKEN, parse_mode="HTML", threaded=True, num_threads=8)
-
-
-def _quiet_api(call, *args, **kwargs):
-    """Молча глотает «старую» кнопку: её уже отработал другой процесс."""
-    try:
-        return call(*args, **kwargs)
-    except Exception as exc:
-        text = str(exc)
-        if "query is too old" in text or "message is not modified" in text:
-            return None
-        raise
-
-
-for _name in ("answer_callback_query", "edit_message_text",
-              "edit_message_reply_markup", "delete_message"):
-    if hasattr(bot, _name):
-        setattr(bot, _name, (lambda fn: lambda *a, **k: _quiet_api(fn, *a, **k))(
-            getattr(bot, _name)))
 db = Store(os.environ.get("RP_DB", "rp_bot.sqlite3"))
 
 _home_text, _home_kb = None, None
@@ -504,33 +486,6 @@ def _page_query(data, message, from_user):
     return _Q()
 
 
-@bot.callback_query_handler(func=lambda c: c.data == "check_sub")
-def cb_check_sub(c):
-    uid = c.from_user.id
-    chat_id = cb_chat(c)
-    p = db.get_player(uid)
-    if p:
-        return bot.answer_callback_query(c.id, "Ты уже в игре", show_alert=True)
-    if not _channel_ok(uid, strict=True):
-        return bot.answer_callback_query(
-            c.id, "Подписка не найдена. Подпишись и попробуй снова",
-            show_alert=True)
-    SUBSCRIBE_WAITING.pop(uid, None)
-    bot.answer_callback_query(c.id, "Подписка подтверждена")
-    cfg = config.CITIES[config.START_CITY]
-    snow = SEASON_EMOJI.get(config.SEASON, "")
-    msg = bot.send_message(
-        chat_id,
-        f"{snow} <b>ДОБРО ПОЖАЛОВАТЬ НА ДАЛЬНИЙ ВОСТОК</b>\n"
-        f"━━━━━━━━━━━━━━━━━━\n\n"
-        f"Город за окном горит огнями, а снег идёт уже третьи сутки.\n"
-        f"Хабаровск встречает тебя не шарфом, а возможностями.\n\n"
-        f"<i>Как тебя зовут? Напиши имя и фамилию — так будет в паспорте.</i>",
-        reply_markup=types.ForceReply(selective=False),
-    )
-    bot.register_next_step_handler(msg, _set_name)
-
-
 @bot.callback_query_handler(func=lambda c: c.data.startswith("shop_page:"))
 def cb_shop_page(c):
     p = upd_from(c)
@@ -702,53 +657,6 @@ def cmd_any_text(m):
     menu_photo_new(m.chat.id, p, text, kb)
 
 
-SUBSCRIBE_WAITING = {}   # user_id -> True: ждёт проверки подписки
-
-
-def _channel_ok(user_id, strict=False):
-    """Состоит ли человек в канале.
-
-    strict=True — при ошибке проверки доступ закрыт (не пускаем вслепую).
-    """
-    cid = getattr(config, "SUBSCRIBE_CHANNEL_ID", 0)
-    if not cid:
-        print("ПОДПИСКА: CHANNEL_ID не задан — проверка пропущена",
-              flush=True)
-        return True
-    try:
-        member = bot.get_chat_member(cid, user_id)
-        ok = member.status in ("member", "administrator", "creator")
-        print("ПОДПИСКА:", user_id, "статус", member.status,
-              "->", "пускаем" if ok else "не подписан", flush=True)
-        return ok
-    except Exception as exc:
-        print("ПОДПИСКА: ошибка проверки", user_id, type(exc).__name__,
-              str(exc)[:160], flush=True)
-        return not strict
-
-
-def subscribe_screen(chat_id, notice=None):
-    """Экран «подпишись на канал»."""
-    head = (notice + "\n\n") if notice else ""
-    name = getattr(config, "SUBSCRIBE_CHANNEL_NAME", "") or "канал"
-    kb = types.InlineKeyboardMarkup(row_width=1)
-    link = getattr(config, "SUBSCRIBE_CHANNEL_LINK", "")
-    if link:
-        kb.add(types.InlineKeyboardButton("📢 Подписаться на " + name, url=link))
-    kb.add(btn("✅ Проверить подписку", "check_sub"))
-    bot.send_message(
-        chat_id,
-        head + "🦅 <b>Один шаг до Дальнего Востока</b>\n"
-        "━━━━━━━━━━━━━━━━━━\n\n"
-        "Чтобы играть, подпишись на наш канал — там новости, ивенты "
-        "и раздачи.\n\n"
-        "1️⃣ Нажми «📢 Подписаться на " + name + "»\n"
-        "2️⃣ Вернись сюда и нажми «✅ Проверить подписку»\n\n"
-        "<i>Без подписки вход в игру закрыт.</i>",
-        reply_markup=kb,
-    )
-
-
 def upd_from(c):
     return db.get_player(c.from_user.id)
 
@@ -803,9 +711,6 @@ def cmd_start(m):
         text, kb = home_view(player)
         bot.send_message(m.chat.id, text, reply_markup=navbar.keyboard())
         return
-    if not _channel_ok(m.from_user.id, strict=True):
-        SUBSCRIBE_WAITING[m.from_user.id] = True
-        return subscribe_screen(m.chat.id)
     msg = bot.send_message(
         m.chat.id,
         f"{snow} <b>ДОБРО ПОЖАЛОВАТЬ НА ДАЛЬНИЙ ВОСТОК</b>\n"
@@ -1788,8 +1693,9 @@ def admin_home_view(now=None):
     online = db.conn.execute(
         "SELECT COUNT(*) AS n FROM players WHERE ? - last_work < 3600", (now,)
     ).fetchone()["n"]
-    econ = db.economy_breakdown()
-    money_total = econ["total"]
+    money_total = db.conn.execute(
+        "SELECT COALESCE(SUM(balance), 0) AS s FROM players"
+    ).fetchone()["s"]
     homes_n = db.conn.execute("SELECT COUNT(*) AS n FROM housing").fetchone()["n"]
     last_ev = db.last_regular_event(now)
     if last_ev:
@@ -1806,14 +1712,9 @@ def admin_home_view(now=None):
         "╭──────────────────────╮\n"
         f"│ 🎭 Игроков всего: <b>{players_n}</b>\n"
         f"│ 🟢 Активных за час: <b>{online}</b>\n"
-        f"│ 💰 Всего в экономике: <b>{logic.money(money_total)}</b>\n"
-        f"│ \u2003на руках: {logic.money(econ['cash'])}\n"
-        f"│ \u2003машины: {logic.money(econ['cars'])} ({econ['cars_n']})\n"
-        f"│ \u2003бизнесы: {logic.money(econ['biz'])} ({econ['biz_n']})\n"
-        f"│ \u2003жильё: {logic.money(econ['housing'])} ({econ['housing_n']})\n"
-        f"│ \u2003магазины: {logic.money(econ['shops'])} ({econ['shops_n']})\n"
-        f"│ \u2003техника: {logic.money(econ['tech'])} ({econ['tech_n']})\n"
-        f"│ \u2003одежда: {logic.money(econ['clothes'])} ({econ['clothes_n']})\n"
+        f"│ 💰 В экономике: <b>{logic.money(money_total)}</b>\n"
+        f"│ 🏠 Жилья куплено: <b>{homes_n}</b>\n"
+        f"│ 💼 Магазинов куплено: <b>{db.shops_of_all()}</b>\n"
         "╰──────────────────────╯\n"
         f"📅 Событие: {ev_line}{alert}\n"
         f"🕒 <i>{logic.dv_stamp(now)}</i>"
