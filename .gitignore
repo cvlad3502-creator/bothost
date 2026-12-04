@@ -1,0 +1,9 @@
+﻿# зависимости
+__pycache__/
+*.pyc
+.env.backup
+backups/
+__pycache__
+
+# база не нужна в git — она на хостинге живёт отдельно
+rp_bot.sqlite3
